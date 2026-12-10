@@ -45,9 +45,8 @@ def load_config(path) -> dict:
     cfg.setdefault("shrink", 0.0)
     cfg.setdefault("tau", DEFAULT_TAU)
     cfg.setdefault("splits", ["spatial", "temporal"])
-    # "leaky" reproduces the pre-fix behaviour (panel's whole-frame baked column) as the control
-    # arm; "geo_month" is the default because it is the key that lets a held-out region borrow a
-    # reference at all (lab/estimand/peers.py) — cluster_month gives a held-out cluster none.
+    # "leaky" is the control arm (the panel's whole-frame baked column). "geo_month" is the default
+    # because it is the key that lets a held-out region borrow a reference (lab/estimand/peers.py).
     cfg.setdefault("peer_key", "geo_month")
     cfg.setdefault("lat_band", 20.0)
     cfg.setdefault("elev_band", 1000.0)
@@ -87,11 +86,10 @@ def _score_arm(arm, train, test, features, tau):
     y = (test["ztilde"].to_numpy() <= tau).astype(int)
     curve = decision_curve(y, prob, DEFAULT_THRESHOLDS)
     return {
-        # The headline: net benefit at the midpoint threshold. The whole curve travels with it.
+        # Headline: net benefit at the midpoint threshold; the whole curve travels with it.
         "net_benefit": net_benefit(y, prob, 0.20),
         "decision_curve": curve,
-        # -pred is the risk score: a more negative predicted ztilde means a field falling
-        # further behind its own norm, so it ranks higher for a visit.
+        # -pred is the risk score: a more negative predicted ztilde ranks higher for a visit.
         "precision_at_25": precision_at_k(y, -pred, 25),
         "spearman": spearman(pred, test["ztilde"].to_numpy()),
         "event_rate": float(np.mean(y)),
@@ -100,25 +98,16 @@ def _score_arm(arm, train, test, features, tau):
 
 
 def _score_fold(cfg: dict, panel: pd.DataFrame, train_raw: pd.DataFrame, test_raw: pd.DataFrame):
-    """Peer-transform a fold, then build its target on the WHOLE PANEL — not just train+test.
+    """Peer-transform a fold, then build its target on the WHOLE PANEL, not just train+test.
 
-    `forward_chaining` (splits.py) deliberately embargoes rows with `obs_date < boundary <=
-    label_date`: their label isn't knowable at prediction time, so they belong in neither train nor
-    test. But `alpha_hat` is a strictly-prior expanding mean of `ndvi_z_peer`, a FEATURE — an
-    embargoed row's feature exists at prediction time even though its label doesn't, so it is a
-    legitimate prior observation for a later row of the same site and must still feed `alpha_hat`.
-    Restricting to the train+test union (as opposed to `panel`) would silently drop it again.
+    `forward_chaining` embargoes rows with `obs_date < boundary <= label_date`: no knowable label,
+    but their feature exists, so they are legitimate priors for a later row's `alpha_hat` (a
+    strictly-prior expanding mean of `ndvi_z_peer`) and must still feed it.
 
-    `panel` is peer-transformed as a whole using stats fit on `train_raw` alone (fitting on rows
-    outside `train_raw`, even embargoed ones, would be the leak this module exists to remove); then
-    `build_target` runs once over all of `panel`, and the fold's train/test rows are picked back out
-    by index. `alpha_hat` never looks at a row's own `ndvi_z_peer`, only strictly earlier ones,
-    whichever side of the boundary — or the embargo gap — they sit on.
-
-    `within_xy`'s degenerate-column decision (`std < 1e-12`) is still made from the train rows only
-    (`train_mask`), never the whole panel — deciding it from non-training data, even embargoed rows
-    folded in for `alpha_hat`'s sake, would be the same transduction `fit_peer_stats` refuses by only
-    ever seeing training rows.
+    The panel is peer-transformed with stats fit on `train_raw` alone (fitting on anything else is
+    the leak this module exists to remove); `build_target` then runs once over all of it and the
+    fold's rows are picked back out by index. `within_xy`'s degenerate-column decision likewise uses
+    the train rows only.
 
     Returns (train_t, test_t, features, peer_coverage).
     """
@@ -126,19 +115,15 @@ def _score_fold(cfg: dict, panel: pd.DataFrame, train_raw: pd.DataFrame, test_ra
 
     peer_key_kind = cfg["peer_key"]
     if peer_key_kind == "leaky":
-        # The control arm: today's whole-frame column, untouched. Coverage is trivially 1.0 —
-        # every row already carries the (leaky) reference panel.py baked in.
+        # Control arm: the panel's own (leaky) column, so coverage is trivially 1.0.
         applied, peer_coverage = panel, 1.0
     else:
         bands = {"lat_band": cfg["lat_band"], "elev_band": cfg["elev_band"]}
         stats = fit_peer_stats(train_raw, peer_key_kind, **bands)
         applied, _ = apply_peer_z(panel, stats, peer_key_kind, **bands)
-        # peer_coverage: the share of TEST rows for which `ndvi_z_peer` specifically got a
-        # reference. Defined off this column rather than apply_peer_z's own returned fraction,
-        # which counts a row covered if EITHER ndvi or rvi found a bucket entry — ndvi_z_peer is
-        # the load-bearing feature (+0.0642 permutation importance vs. +0.0051 for the next one)
-        # and radar is additive-never-a-gate in this codebase, so a combined figure would
-        # misreport the metric that actually matters.
+        # Share of TEST rows where `ndvi_z_peer` itself got a reference. Not apply_peer_z's fraction,
+        # which counts a row covered if either ndvi or rvi matched, and ndvi_z_peer is the load-bearing
+        # feature.
         test_z = applied.loc[applied.index.isin(test_raw.index), "ndvi_z_peer"]
         peer_coverage = float(test_z.notna().mean()) if len(test_z) else 0.0
 
@@ -166,11 +151,8 @@ def run_experiment(cfg: dict, df: pd.DataFrame) -> dict:
 
     peer_key_kind = cfg["peer_key"]
 
-    # Changing peer_key changes ndvi_z_peer, and within_y/delta_z define their target IN TERMS OF
-    # ndvi_z_peer (alpha_hat is derived from it; delta_z subtracts it directly) — so for those two
-    # kinds, a different peer_key is a different target, not just different features. Only
-    # level_z's target (forward_z, from the label's own cluster/date cohort) is peer-key-independent
-    # and safe to compare across keys. See spec §7a.
+    # within_y/delta_z define their target in terms of ndvi_z_peer, so for them a different peer_key
+    # is a different target; only level_z is comparable across keys (spec §7a).
     if cfg["target"] != "level_z" and peer_key_kind != "leaky":
         print(f"[run] warning: target={cfg['target']!r} is defined in terms of ndvi_z_peer, so "
               f"peer_key={peer_key_kind!r} changes the TARGET, not just the features — its numbers "
@@ -178,21 +160,16 @@ def run_experiment(cfg: dict, df: pd.DataFrame) -> dict:
               "(docs/superpowers/specs/2026-08-26-two-way-demeaned-estimand-design.md §7a)",
               file=sys.stderr)
 
-    # `ndvi_z_peer` (and therefore `alpha_hat`, which is derived from it) must be fit on training
-    # rows alone, so both the peer transform AND build_target move inside the fold loop: splitting
-    # now happens on the raw panel, before either has been computed. `build_target` runs over the
-    # WHOLE panel `df`, not just this fold's train/test union, so a forward_chaining embargo row
-    # (obs_date < boundary <= label_date: no knowable label, but its feature exists) still feeds a
-    # later row's `alpha_hat` — see `_score_fold`.
+    # The peer transform and build_target run per fold (fit on training rows alone). `build_target`
+    # sees the WHOLE panel so a forward_chaining embargo row still feeds a later row's `alpha_hat`
+    # (see `_score_fold`).
     folds = []
     for split_name in cfg["splits"]:
         for fold_name, train_raw, test_raw in SPLITS[split_name](df):
             train_t, test_t, features, peer_coverage = _score_fold(cfg, df, train_raw, test_raw)
 
             if train_t.empty or test_t.empty:
-                # A real finding under an honest cluster-keyed reference (delta_z / within_y are
-                # defined in terms of ndvi_z_peer, so no reference means no target), not a defect
-                # to paper over — skip the fold rather than handing sklearn zero rows.
+                # No reference means no target for delta_z/within_y: a real finding, so skip the fold.
                 which = "train" if train_t.empty else "test"
                 msg = (f"[run] skipping fold {fold_name!r} ({split_name}): target={cfg['target']!r} "
                        f"peer_key={peer_key_kind!r} produced an empty {which} frame "
@@ -208,9 +185,8 @@ def run_experiment(cfg: dict, df: pd.DataFrame) -> dict:
             folds.append({"split": split_name, "fold": fold_name,
                           "peer_coverage": peer_coverage, "arms": scored})
 
-    # Keyed by split protocol first: a blocked (spatial) fold and a forward-chaining (temporal)
-    # fold are evidence of different things (splits.py), so pooling their means into one number —
-    # as a flat fold list would — silently averages two validation protocols together.
+    # Keyed by split protocol: spatial and temporal folds are different evidence, so pooling them
+    # would average two validation protocols together.
     summary = {}
     for split_name in cfg["splits"]:
         split_folds = [f for f in folds if f["split"] == split_name]
@@ -218,33 +194,23 @@ def run_experiment(cfg: dict, df: pd.DataFrame) -> dict:
         skipped_folds = [f for f in split_folds if not f["arms"]]
         summary[split_name] = {}
         if not scored_folds:
-            # Every fold in this split was skipped — an empty summary would look like a real (if
-            # unlucky) result rather than "nothing to report"; better to report nothing at all.
+            # Every fold skipped: report nothing rather than an empty summary that looks like a result.
             continue
         for name in cfg["arms"]:
             per_fold = {m: [f["arms"][name][m] for f in scored_folds]
                         for m in ("net_benefit", "precision_at_25", "spearman")}
             s = {f"{m}_mean": float(np.nanmean(v)) for m, v in per_fold.items()}
             s.update({f"{m}_ci": bootstrap_ci(v, seed=cfg["seed"]) for m, v in per_fold.items()})
-            # Same value for every arm in a split — coverage is a property of the fold's peer
-            # transform, not of the arm — but recorded per-arm so `summary`'s {split: {arm: {...}}}
-            # shape (and every consumer of it) stays exactly as it was. Averaged over every fold
-            # in the split, skipped ones included: their (typically 0.0) coverage is real signal.
+            # Per-arm for a stable summary shape, though coverage is a property of the fold. Skipped folds
+            # are included: their (typically 0.0) coverage is signal.
             s["peer_coverage_mean"] = float(np.nanmean([f["peer_coverage"] for f in split_folds]))
-            # A partially-skipped split must not average its survivors and print as if nothing were
-            # lost: `folds_scored`/`folds_attempted` travel with every arm's numbers (same
-            # per-arm-duplication as peer_coverage_mean above), and `skipped_folds` names which ones
-            # were dropped and why, so a 2-of-4-cluster result can never be read as a 4-cluster one.
+            # A partially skipped split must not read as complete, so these travel with the numbers.
             s["folds_scored"] = len(scored_folds)
             s["folds_attempted"] = len(split_folds)
             s["skipped_folds"] = [{"fold": f["fold"], "reason": f["skipped"]} for f in skipped_folds]
             summary[split_name][name] = s
 
-    # Descriptive only, not used for scoring: how many rows in the raw panel have enough field
-    # history to ever carry a target at all. The fold loop above builds its own train/test target
-    # per split (ndvi_z_peer, and therefore alpha_hat, must be fold-fit), so there is no longer one
-    # whole-panel `frame` to report a single N from; this reproduces that count for provenance,
-    # the way `manifest` describes the panel rather than what any one fold scored.
+    # Descriptive only: rows with enough history to carry a target at all, for provenance.
     scored_rows = len(build_target(df, cfg["target"], features=cfg["features"],
                                     min_history=cfg["min_history"], shrink=cfg["shrink"])[0])
 
@@ -269,9 +235,7 @@ def main(argv=None) -> int:
     out = Path(args.out or Path(args.config).with_suffix(".result.json"))
     out.write_text(json.dumps(result, indent=2, default=float))
 
-    # Every fold produced an empty train or test frame (e.g. delta_z under cluster_month, where a
-    # held-out cluster has no reference at all) — `summary` is empty per split, not a real result.
-    # Say so plainly and fail the run rather than reporting nothing as if it were something.
+    # Every fold was empty (e.g. delta_z under cluster_month): fail rather than report nothing.
     if result["folds"] and all(f.get("skipped") for f in result["folds"]):
         print(f"{out}\n", file=sys.stderr)
         print(f"error: every fold was skipped (0/{len(result['folds'])} scored) — "
@@ -296,8 +260,7 @@ def main(argv=None) -> int:
         split_folds = [f for f in result["folds"] if f["split"] == split_name]
         skipped = [f for f in split_folds if f.get("skipped")]
         if not split_summary:
-            # Every fold in this split was skipped: say so instead of printing a bare, empty header
-            # that a reader could mistake for "this split just wasn't run".
+            # Say so rather than print a bare header that reads as "not run".
             print(f"[{split_name}]  0/{len(split_folds)} folds scored — every fold was skipped:")
             for f in skipped:
                 print(f"    {f['fold']}: {f['skipped']}")
@@ -312,10 +275,7 @@ def main(argv=None) -> int:
                   f"   peer_coverage {s['peer_coverage_mean']:.3f}"
                   f"   folds {s['folds_scored']}/{s['folds_attempted']}")
         if skipped:
-            # A PARTIALLY skipped split: the averaged numbers above are real, but they are an
-            # average over the survivors, not over every fold the protocol attempted — say which
-            # ones were dropped and why, right next to the numbers a reader would otherwise cite
-            # as e.g. "4-cluster leave-one-cluster-out" when only 2 clusters actually scored.
+            # Averages cover only the surviving folds; name the skipped ones next to the numbers.
             print(f"  ({len(skipped)}/{len(split_folds)} folds skipped:")
             for f in skipped:
                 print(f"    {f['fold']}: {f['skipped']}")

@@ -47,14 +47,9 @@ function evaluatePixel(s) {
 }
 """
 
-# Raw Sentinel-2 L2A band means, in the exact set Presto was pre-trained on (B1/B9/B10 are dropped
-# upstream by Presto itself, so they are not requested here). This is deliberately *separate* from
-# `_EVALSCRIPT`: the index evalscript is what the serving path and the tabular features use, and
-# reusing one script for both would couple a modelling experiment to the production feature cache.
-#
-# Values come back as L2A surface reflectance in [0, 1]. Presto normalises Earth Engine's 0-10000
-# integers by dividing by 1e4, so CDSE's float reflectance is already on Presto's scale and needs no
-# further scaling — see `embeddings.build_input`.
+# Raw Sentinel-2 L2A band means in the set Presto was pre-trained on. Separate from `_EVALSCRIPT` so
+# a modelling experiment is not coupled to the production feature cache. CDSE reflectance is already
+# on Presto's [0, 1] scale (see `embeddings.build_input`).
 _S2_BANDS_EVALSCRIPT = """
 //VERSION=3
 function setup() {
@@ -86,17 +81,14 @@ function evaluatePixel(s) {
 
 S2_BAND_KEYS = ("b02", "b03", "b04", "b05", "b06", "b07", "b08", "b8a", "b11", "b12")
 
-# Sentinel-1 C-band backscatter. Radar sees through cloud, which is the entire reason this exists:
-# optical gaps cluster in exactly the rainy months when a drought or disease signal matters most.
+# Sentinel-1 C-band backscatter: radar sees through cloud, and optical gaps cluster in the rainy
+# months when drought and disease signals matter most.
 #
-#   RVI  = 4 * VH / (VV + VH)        Radar Vegetation Index, ~0 for bare soil, ~1 for dense canopy.
-#                                    Sensitive to canopy volume scattering, so it tracks biomass
-#                                    where NDVI tracks greenness — related but not redundant.
-#   VH/VV                            Cross- to co-polarised ratio; rises with vegetation structure
-#                                    and is less sensitive to incidence-angle geometry than VH alone.
+#   RVI  = 4 * VH / (VV + VH)   ~0 bare soil, ~1 dense canopy; tracks biomass where NDVI tracks
+#                               greenness.
+#   VH/VV                       rises with vegetation structure; less sensitive to incidence angle.
 #
-# Linear power units (not dB) so the means are physically meaningful before averaging: averaging
-# decibels averages logarithms, which is not the mean backscatter.
+# Linear power, not dB: averaging decibels averages logarithms, not backscatter.
 _S1_EVALSCRIPT = """
 //VERSION=3
 function setup() {
@@ -118,19 +110,12 @@ function evaluatePixel(s) {
 """
 
 
-# Normalised-difference indices are mathematically bounded to [-1, 1]. EVI is not a normalised
-# difference: its denominator `NIR + 6*Red - 7.5*Blue + 1` goes NEGATIVE when blue reflectance is
-# high (haze, thin cloud, failed atmospheric correction), and the evalscript ratio then blows up.
-# Measured on this repository's band cache (6,925 observations, 165 sites): 3.08% of denominators
-# are negative and 4.03% of EVI values fall outside [-1, 1], reaching 82.4. `data/training_set.parquet`
-# carries the same contamination -- 2.63% of rows, range -32.4 .. 82.4 -- so every model trained on
-# `evi` has been fed values two orders of magnitude out of range.
+# EVI is not bounded to [-1, 1]: its denominator `NIR + 6*Red - 7.5*Blue + 1` goes negative under
+# haze or thin cloud and the ratio blows up (4% of cached values, up to 82.4).
 #
-# The out-of-range value is set to NaN, not clipped: with a negative denominator over a green canopy
-# the ratio is negative, so clipping would report a cloudy pixel over a HEALTHY field as -1, "worst
-# possible vegetation". That is the same failure `data/meteo.py` records for a missing ET0 read as
-# zero. Only the offending index is NaN'd -- the interval is kept, because dropping it would discard
-# a perfectly good NDVI along with the bad EVI.
+# Out-of-range values become NaN, not a clip: clipping would report a cloudy pixel over a healthy
+# field as -1, "worst possible vegetation". Only the bad index is NaN'd; the interval keeps its
+# good NDVI.
 _INDEX_RANGE = {"ndvi": (-1.0, 1.0), "ndwi": (-1.0, 1.0), "ndmi": (-1.0, 1.0), "evi": (-1.0, 1.0)}
 
 
@@ -246,12 +231,8 @@ class SentinelClient:
                     "resy": res_m,
                 },
             }
-            # Retry on 429. A bulk backfill (165 sites x 4 years x 10 bands) hits the CDSE rate
-            # limit reliably, and without this the request fails, returns [], and the caller
-            # caches the empty list as though the site genuinely had no imagery. That poisoned
-            # 42% of a band fetch — concentrated in whole clusters, which is exactly the pattern
-            # that corrupts leave-one-cluster-out. Serving is unaffected: it makes one request at
-            # a time and never retries more than a request's own latency budget.
+            # Retry on 429. A bulk backfill hits the CDSE rate limit, and without a retry the failure returns
+            # [] and gets cached as "no imagery" (it poisoned 42% of a band fetch, in whole clusters).
             for attempt in range(5):
                 resp = requests.post(
                     settings.SENTINEL_STATS_URL,

@@ -4,11 +4,9 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 
-# The field list here is `data/backend_schema.py`'s `_FARMER_FEATURES_SQL`, copied field-for-field —
-# do not add or rename a field without updating that query's SELECT list too. Every field defaults
-# to None, the same value a LEFT JOIN against an absent `farms`/`farmers_ml_profiles` row produces,
-# so a payload that omits a field is indistinguishable downstream from a database NULL for it. See
-# `serving/pipeline.py::PredictionsService._fetch_farmer_data`.
+# Mirrors `data/backend_schema.py`'s `_FARMER_FEATURES_SQL` field-for-field; change both together.
+# Every field defaults to None, the same as a LEFT JOIN miss, so an omitted field is
+# indistinguishable from a database NULL.
 class FarmerPayload(BaseModel):
     farm_size: float | None = None
     state: str | None = None
@@ -17,9 +15,8 @@ class FarmerPayload(BaseModel):
     crops: list[str] | None = None
     yield_value: float | None = None
     has_extension_access: bool | None = None
-    # Protected attributes (`domain/risk.py::PROTECTED_ATTRIBUTES`) — carried for fairness
-    # *measurement* only. `PredictionsService._coping_signals` must never put either into the dict
-    # it hands to `risk.assess_vulnerability`, which raises if they leak in.
+    # Protected attributes: for fairness measurement only. `_coping_signals` must never pass them to
+    # `risk.assess_vulnerability`, which raises if they leak in.
     household_max_education: int | None = None
     head_gender: str | None = None
     shock_level: int | None = None
@@ -37,17 +34,13 @@ class FarmerPayload(BaseModel):
     crop_diversity_score: int | None = None
 
 
-# There is no per-request model selection. The vegetation hazard comes from whichever source
-# `settings.VEGETATION_HAZARD_SOURCE` names, service-wide, and the response reports what actually
-# answered in `model_version`. The old `model_name`/`model_alias` fields named an MLflow registry
-# entry that no loader has read since the registry rewrite; pydantic ignores unknown fields, so a
-# client still sending them keeps working.
+# No per-request model selection: `settings.VEGETATION_HAZARD_SOURCE` is service-wide and
+# `model_version` reports what answered. Clients still sending the old `model_name`/`model_alias`
+# are ignored, not rejected.
 class FarmerPredictionRequest(BaseModel):
     farmer_id: str
-    # Optional and additive: the deployed Kotlin backend sends only `farmer_id` today, so this must
-    # stay absent-by-default forever until that changes. When present, `PredictionsService` uses it
-    # instead of reading the backend's tables; when absent, the database read is the fallback — see
-    # `pipeline.py`. Do not make this required.
+    # Optional: the deployed Kotlin backend sends only `farmer_id`, so this must stay absent-by-default.
+    # When present it replaces the database read (see `pipeline.py`).
     farmer: FarmerPayload | None = None
 
 class CoordinatesColdStartPredictionRequest(BaseModel):
@@ -57,9 +50,7 @@ class CoordinatesColdStartPredictionRequest(BaseModel):
     crop_type: str | None = "Maize"
     farm_size: float | None = 1.5
 
-# The same shape `data/backend_schema.py::list_fields` returns today — the contract is defined by
-# that query, not invented here. See `jobs/precompute.py::run` and the nightly-job-ownership plan:
-# this is what lets Kotlin hand in a field list instead of this service reading the backend's schema.
+# Same shape as `data/backend_schema.py::list_fields`, which defines the contract.
 class PrecomputeField(BaseModel):
     field_id: str
     latitude: float = Field(..., ge=-90, le=90)

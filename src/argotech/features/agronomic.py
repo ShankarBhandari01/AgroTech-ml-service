@@ -42,41 +42,31 @@ FEATURE_COLUMNS = [
 ]
 
 
-# ---------------------------------------------------------------------------------------------
-# What the *model* consumes, as opposed to what gets computed and stored.
-#
-# These are deliberately separate. FEATURE_COLUMNS is the `field_features` schema — changing it
-# migrates a table. MODEL_FEATURES is a modelling decision, and a retrain is the only thing it
-# costs. Keeping them fused would mean every experiment on the feature set is a schema change.
-# ---------------------------------------------------------------------------------------------
+# --- What the model consumes, as opposed to what is computed and stored. FEATURE_COLUMNS is the
+# --- `field_features` schema (changing it migrates a table); MODEL_FEATURES is a modelling decision
+# --- that costs only a retrain.
 
-# Permutation importance on a held-out cluster scores these at or below zero, and most are algebraic
-# restatements of columns we keep: vci and rain_anomaly_30 are normalisations of ndvi and rain_30,
-# water_deficit_30 is the complement of water_satisfaction_30, gdd_since_onset tracks gdd_90.
-# `longitude` is pure cluster identity, which is exactly what we are trying to normalise away.
+# Permutation importance on a held-out cluster is at or below zero, and most are algebraic
+# restatements of kept columns. `longitude` is cluster identity, which we are trying to normalise
+# away.
 UNINFORMATIVE = frozenset({
     "vci", "water_deficit_30", "rain_anomaly_30", "longitude", "gdd_since_onset", "tmin_mean_30",
 })
 
-# Features that carry a strong regional signature and so get a within-cluster twin. The cross-region
-# generalisation literature (leave-one-country-out on sub-Saharan maize, arXiv 2605.08113) finds that
-# label distribution shift is the binding constraint; our label is already peer-standardised within
-# cluster x date, but these inputs still hand the model raw cluster identity.
+# Features with a strong regional signature get a within-cluster twin, since label distribution
+# shift is the binding constraint on cross-region generalisation (arXiv 2605.08113).
 CLUSTER_RELATIVE = [
     "gdd_90", "tmax_mean_30", "diurnal_range_30", "heat_stress_days",
     "rain_30", "rain_90", "et0_90", "water_satisfaction_30", "dry_spell_30", "dry_spell_90",
     "rh_mean_30", "radiation_90", "ndvi", "ndmi", "evi",
-    # Backscatter is strongly land-cover and terrain dependent, so its regional signature is at
-    # least as strong as the optical bands' — it needs the twin more, not less.
+    # Backscatter is strongly land-cover dependent, so it needs the twin at least as much.
     "rvi", "vh_vv_ratio",
 ]
 
 CZ_SUFFIX = "_cz"
 
-# Sentinel-1 derived columns, named so an ablation can drop exactly the radar contribution and
-# nothing else. The comparison that matters is radar-on vs radar-off on the *same* parquet: the
-# dataset builder keys its window off `date.today()`, so two builds on different days are not a
-# controlled comparison.
+# Sentinel-1 columns, named so an ablation can drop exactly the radar contribution. Compare on the
+# same parquet: the builder keys its window off `date.today()`.
 RADAR_FEATURES = frozenset({"rvi", "vh_vv_ratio", "rvi_z_peer",
                             "rvi" + CZ_SUFFIX, "vh_vv_ratio" + CZ_SUFFIX})
 

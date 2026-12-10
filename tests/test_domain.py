@@ -56,14 +56,12 @@ def test_risk():
     assert abs(risk.noisy_or([0.4, 0.4]) - 0.64) < 1e-9        # hazards compound
     assert risk.noisy_or([]) == 0.0
 
-    # The hazard maps are smooth and strictly monotone, so a component is never exactly 0 or 1.
-    # A calm field therefore carries a small floor rather than a hard zero -- that is the point:
-    # exact zeros tie 22% of the panel at the bottom of the queue where nothing can order them.
+    # Hazard maps are strictly monotone, so a calm field carries a small floor, not a hard zero (exact
+    # zeros tie the bottom of the queue).
     calm = risk.assess_hazard(water_satisfaction=1.0, dry_spell_days=0, cumulative_dsv=0, heat_days=0)
     assert 0.0 < calm.combined < 0.05 and calm.dominant == "none"
 
-    # At the published spray threshold the disease component reads RAMP_HI, not 1.0. Leaving
-    # headroom is what lets a field facing disease AND drought outrank one facing disease alone.
+    # At the spray threshold disease reads RAMP_HI, not 1.0, so disease AND drought outranks disease alone.
     blight = risk.assess_hazard(water_satisfaction=0.95, dry_spell_days=1, cumulative_dsv=18, heat_days=0)
     assert blight.dominant == "disease"
     assert blight.disease == pytest.approx(risk.RAMP_HI, abs=1e-6)
@@ -97,18 +95,15 @@ def test_risk():
     bad = risk.assess_risk(drought, exposure, fragile)
     good = risk.assess_risk(calm, exposure, resilient)
     assert bad.risk_score > good.risk_score
-    # Expected loss is no longer ever exactly zero: the hazard maps are strictly monotone, so a
-    # calm, well-resourced farm carries a small floor (~1.3% of value at risk here) instead of a
-    # hard 0.00. That is deliberate -- an exact zero is a tie, and 22% of the committed panel used
-    # to sit on it, unrankable. The ordering, which is what the queue uses, is unaffected.
+    # Expected loss is never exactly zero: a calm farm carries a small floor (~1.3% of value at risk).
+    # The ordering the queue uses is unaffected.
     assert bad.expected_loss > good.expected_loss > 0.0
     assert good.expected_loss < 0.05 * exposure.value_at_risk
     assert good.severity == "NORMAL"
     assert good.severity == "NORMAL"
     assert 0.0 <= bad.risk_score <= 100.0
 
-    # Same hazard, same exposure: the more vulnerable farm ranks higher, but the resilient one is
-    # still flagged rather than zeroed out.
+    # Same hazard and exposure: the more vulnerable farm ranks higher, the resilient one is still flagged.
     a = risk.assess_risk(drought, exposure, fragile)
     b = risk.assess_risk(drought, exposure, resilient)
     assert a.risk_score > b.risk_score > 0.0
@@ -145,8 +140,7 @@ def test_no_hazard_component_can_reach_the_noisy_or_absorbing_state():
     for name in ("drought", "disease", "heat", "vegetation"):
         assert getattr(worst, name) < 1.0, f"{name} saturated"
 
-    # And the property that saturation destroys: adding a second severe hazard must still raise
-    # the combined value. Under the old clamped ramps this was false whenever one component hit 1.
+    # A second severe hazard must still raise the combined value (saturation used to prevent this).
     one = risk.assess_hazard(water_satisfaction=0.0, dry_spell_days=30, cumulative_dsv=0, heat_days=0)
     two = risk.assess_hazard(water_satisfaction=0.0, dry_spell_days=30, cumulative_dsv=36, heat_days=0)
     assert two.combined > one.combined, "a second severe hazard did not raise combined hazard"
@@ -173,8 +167,7 @@ def test_evi_is_nan_where_undefined_not_a_plausible_number():
 
     assert math.isnan(indices.evi(nir=0.0, red=0.0, blue=1.0 / 7.5)), "denom == 0 must be NaN"
 
-    # Nothing in range may ever escape [-1, 1]: sweep a grid of plausible reflectances and assert
-    # every finite result is a valid index value.
+    # Sweep plausible reflectances: every finite result must be a valid index value.
     for nir in (0.0, 0.05, 0.2, 0.4, 0.7, 1.0):
         for red in (0.0, 0.05, 0.2, 0.5, 1.0):
             for blue in (0.0, 0.05, 0.15, 0.4, 1.0):
@@ -258,7 +251,7 @@ def test_risk_score_and_severity_are_exposure_free():
     vuln = risk.assess_vulnerability({"has_irrigation": 0, "used_fertilizer": 1,
                                       "asset_score": 0.2, "market_access": 0.5})
 
-    # Three farms differing ONLY in exposure, spanning the real GHS-Panel range (p5 $8 to p95 $1,310)
+    # Three farms differing only in exposure, spanning the GHS-Panel range (p5 $8 to p95 $1,310).
     tiny = risk.assess_risk(hazard, risk.assess_exposure(0.05, 0.8, 250.0), vuln)
     mid = risk.assess_risk(hazard, risk.assess_exposure(0.60, 1.2, 250.0), vuln)
     big = risk.assess_risk(hazard, risk.assess_exposure(5.00, 3.0, 420.0), vuln)
@@ -268,12 +261,10 @@ def test_risk_score_and_severity_are_exposure_free():
         f"{tiny.risk_score} / {mid.risk_score} / {big.risk_score}")
     assert tiny.severity == mid.severity == big.severity, "severity moved with exposure"
 
-    # ...while expected_loss MUST move with exposure -- that is its whole purpose, and the reason
-    # the two fields order a queue differently.
+    # expected_loss must move with exposure; that is why the two fields order a queue differently.
     assert tiny.expected_loss < mid.expected_loss < big.expected_loss
 
-    # And vulnerability must still raise the rate, so an exposure-free ordering favours the
-    # vulnerable rather than merely ignoring them.
+    # Vulnerability must still raise the rate, so an exposure-free ordering favours the vulnerable.
     resilient = risk.assess_vulnerability({"has_irrigation": 1, "used_fertilizer": 1,
                                            "has_extension_access": 1, "received_credit": 1,
                                            "crop_diversity": 1.0, "asset_score": 0.9,
@@ -301,25 +292,21 @@ def test_risk_score_can_order_a_queue_without_ties():
     exposure = risk.assess_exposure(0.6, 1.2, 250.0)
     vuln = risk.assess_vulnerability({"used_fertilizer": 1, "asset_score": 0.3})
 
-    # Fields separated by small but real differences in water satisfaction -- the kind that sit next
-    # to each other in a queue, and precisely the pairs a coarse rounding merges.
+    # Fields separated by small differences in water satisfaction, the pairs coarse rounding merges.
     scores = [risk.assess_risk(
         risk.assess_hazard(water_satisfaction=0.50 - i * 0.00001, dry_spell_days=5,
                            cumulative_dsv=4, heat_days=0),
         exposure, vuln).risk_score for i in range(40)]
 
-    # The step is deliberately fine enough that the OLD `round(score, 1)` merges these fields --
-    # verified by asserting the span is under a tenth of a point. Without this the test would pass
-    # against the very defect it exists to catch, which is the failure mode
-    # docs/superpowers/specs/2026-08-29-dataset-joining-design.md section 7 warns about by name.
+    # The step is fine enough that the old `round(score, 1)` merges these fields (the span is asserted
+    # to be under 0.1 points), so the test cannot pass against the defect it targets.
     assert max(scores) - min(scores) < 0.1, (
         f"fields span {max(scores) - min(scores):.4f} points, which 1dp could resolve; this test "
         "would not detect a regression to coarser rounding")
     assert len(set(scores)) == len(scores), (
         f"risk_score merged {len(scores) - len(set(scores))} of {len(scores)} distinguishable "
         f"fields into ties; a queue cannot order them: {sorted(set(scores))}")
-    # Strictly increasing: `i` lowers water satisfaction, which raises drought hazard. The order
-    # itself must survive the rounding, not merely the distinctness.
+    # Strictly increasing: the order must survive rounding, not just the distinctness.
     assert scores == sorted(scores)
 
 
@@ -333,10 +320,8 @@ def test_severity_is_decided_by_the_exact_score_not_the_rounded_one():
     """
     exposure = risk.assess_exposure(0.6, 1.2, 250.0)
 
-    # The discriminating case, constructed rather than searched for. With vulnerability at 1.0 the
-    # modulation `(0.5 + 0.5v)` is exactly 1, so `exact` is just 100 x combined. At combined 0.6497
-    # the exact score is 64.97 -- ELEVATED -- but `round(64.97, 1)` is 65.0, which the old code read
-    # as CRITICAL. A field's band must not depend on a display rounding.
+    # Constructed case: at vulnerability 1.0 the exact score is 100 x combined = 64.97 (ELEVATED), but
+    # round(64.97, 1) = 65.0 would read CRITICAL. A band must not depend on display rounding.
     maxed = risk.Vulnerability(score=1.0, coping_capacity=0.0, gaps=[])
     boundary = risk.Hazard(drought=0.6497, disease=0.0, heat=0.0, vegetation=0.0,
                            pest=0.0, excess_rain=0.0, weeds=0.0,

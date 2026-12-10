@@ -23,14 +23,11 @@ from argotech.data.db import SessionLocal
 from argotech.serving.container import model_manager
 from argotech.serving.pipeline import gather_upstream
 
-# Upstream courtesy: both APIs are free and rate-limited, and this job has all night. Sequential
-# with a pause is deliberate — parallelism here is what triggered the 429s during training.
+# Both APIs are free and rate-limited: sequential with a pause, since parallelism caused the 429s.
 DELAY_SECONDS = 1.5
 
 
-# `list_fields` moved to data/backend_schema.py, next to the same query the prediction endpoint runs.
-# Its version read coordinates from `farmer_profiles`, where nothing has written them since plot data
-# moved to `farms` — so the filter matched no rows and this job precomputed nothing at all, quietly.
+# `list_fields` lives in data/backend_schema.py beside the query the prediction endpoint runs.
 list_fields = backend_schema.list_fields
 
 
@@ -48,9 +45,8 @@ async def run(limit: int | None = None, delay: float = DELAY_SECONDS,
     db = SessionLocal()
     try:
         if fields is None:
-            # `ensure_schema` is single-instance DDL (see its docstring) — safe for the one nightly
-            # cron process, not for a batch call that a multi-replica API may run concurrently, so
-            # it only runs on the crontab path.
+            # `ensure_schema` is single-instance DDL: safe for the one cron process, not for a batch call
+            # that several API replicas may run concurrently.
             store.ensure_schema(db)
             fields = list_fields(db, limit)
         print(f"Precomputing features for {len(fields)} fields ...")
@@ -61,9 +57,8 @@ async def run(limit: int | None = None, delay: float = DELAY_SECONDS,
             print(f"Done: {summary}")
             return summary
 
-        # The peer reference is a fitted statistic carried in the artifact, so the nightly job needs
-        # it too: a stored row whose `ndvi_z_peer` was standardised against anything else is the
-        # skew this replaced, written to the feature table instead of computed in a request.
+        # The peer reference is fitted and carried in the artifact; standardising against anything else
+        # would store skewed `ndvi_z_peer` values.
         _, _, _, bounds, _, peer_ref = model_manager.agronomic_model()
 
         ok = failed = 0
@@ -85,8 +80,7 @@ async def run(limit: int | None = None, delay: float = DELAY_SECONDS,
             await asyncio.sleep(delay)
 
         pruned = store.prune_features(db)
-        # `degraded` is the quality metric worth alerting on: it is the share of the farmer base for
-        # which the canopy signal — and therefore the learned model — is unavailable tonight.
+        # `degraded`: share of fields with no canopy signal tonight (so no learned model); alert on it.
         summary = {"fields": len(fields), "ok": ok, "degraded": degraded,
                    "failed": failed, "pruned": pruned,
                    "degraded_rate": round(degraded / ok, 3) if ok else None}

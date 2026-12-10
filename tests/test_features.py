@@ -65,18 +65,11 @@ def test_model_features_drop_the_uninformative_and_add_the_twins():
     assert all(c + CZ_SUFFIX in MODEL_FEATURES for c in CLUSTER_RELATIVE)
     assert len(MODEL_FEATURES) == len(set(MODEL_FEATURES)), "duplicate feature name"
 
-# `add_site_climatology`/`CLIM_COLUMN` (the site-climatology baseline) and `artifact_path` (the
-# unbuildable-feature guard) lived in the retired `training/train.py` and have no standalone
-# equivalent to repoint at: `lab.arms.Climatology` replaces the former, tested in
-# `tests/test_arms.py::test_climatology_collapses_onto_zero_under_the_reformulated_target` and
-# `test_climatology_is_a_real_predictor_under_the_level_target`; `lab.export.export_artifact`'s own
-# unbuildable-feature guard replaces the latter, tested in
-# `tests/test_export.py::test_export_rejects_a_feature_serving_cannot_build`.
+# The site-climatology baseline and the unbuildable-feature guard moved out of `training/train.py`;
+# they are tested in `tests/test_arms.py` (Climatology) and `tests/test_export.py`.
 
 
-# ---------------------------------------------------------------------------------------------
-# Sentinel-1 radar block (phase D)
-# ---------------------------------------------------------------------------------------------
+# --- Sentinel-1 radar block ---
 
 def test_radar_block_is_nan_when_the_site_has_no_coverage():
     """A missing radar observation must yield NaN, never a substituted value.
@@ -97,8 +90,7 @@ def test_radar_block_computes_the_ratio_and_peer_anomaly():
     block = radar_block({"vv": 0.2, "vh": 0.05, "rvi": 0.8}, [0.4, 0.2])
     assert block["rvi"] == 0.8
     assert abs(block["vh_vv_ratio"] - 0.25) < 1e-9
-    # The peer argument is the (mu, sigma) of the shared reference bucket, not a sample: the caller
-    # looks it up, the block never computes it. (0.8 - 0.4) / 0.2 = 2.0.
+    # The peer argument is the (mu, sigma) of the shared bucket, looked up by the caller: (0.8 - 0.4) / 0.2 = 2.0.
     assert abs(block["rvi_z_peer"] - 2.0) < 1e-9
     # A constant reference carries no information, and 0.0 says so without becoming an infinity.
     assert radar_block({"vv": 0.2, "vh": 0.05, "rvi": 0.8}, [0.4, 0.0])["rvi_z_peer"] == 0.0
@@ -189,9 +181,7 @@ def test_cohorts_reject_non_finite_peers():
     assert crashed or statistics.pstdev(poisoned) != statistics.pstdev(clean)
 
 
-# ---------------------------------------------------------------------------------------------
-# Ranking metric
-# ---------------------------------------------------------------------------------------------
+# --- Ranking metric ---
 
 def test_spearman_sign_and_degenerate_cases():
     """The retired `training.train.rank_correlation(risk, forward_z)` and `lab.evaluate.spearman`

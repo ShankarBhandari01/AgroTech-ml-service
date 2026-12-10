@@ -35,9 +35,8 @@ def _panel() -> pd.DataFrame:
 CFG = {"target": "within_y", "features": ["ndvi_z_peer", "rain_30"],
        "arms": ["zero", "persistence", "boosted"], "splits": ["spatial"],
        "min_history": 2, "shrink": 0.0, "seed": 42, "tau": -0.5,
-       # "leaky" is the control arm that reproduces pre-fold-fit behaviour: this fixture bakes
-       # ndvi_z_peer in directly and carries none of the raw ndvi/rvi/latitude/elevation columns
-       # fit_peer_stats needs, exactly like every test above this predates the fold-fitted transform.
+       # "leaky" is the control arm: this fixture bakes ndvi_z_peer in and lacks the raw columns
+       # fit_peer_stats needs.
        "peer_key": "leaky", "lat_band": 20.0, "elev_band": 1000.0}
 
 
@@ -108,9 +107,8 @@ def test_summary_is_grouped_by_protocol_not_pooled_across_them():
     for split_summary in out["summary"].values():
         assert set(split_summary) == set(CFG["arms"])
 
-    # "persistence" and "boosted" vary across folds (unlike "zero", which predicts 0 everywhere and
-    # so trivially agrees with any grouping); on those arms a pooled mean must differ from at least
-    # one protocol's own mean, or the split isn't actually separating anything.
+    # "persistence" and "boosted" vary across folds, so a pooled mean must differ from at least one
+    # protocol's own mean, or the split separates nothing.
     for arm in ("persistence", "boosted"):
         spatial_mean = out["summary"]["spatial"][arm]["net_benefit_mean"]
         temporal_mean = out["summary"]["temporal"][arm]["net_benefit_mean"]
@@ -163,10 +161,8 @@ def test_leaky_reproduces_the_pre_change_numbers():
         exp_temporal = expected["temporal"][name]
         assert len(got_temporal) == len(exp_temporal)
         drift = max(abs(a - b) for a, b in zip(got_temporal, exp_temporal, strict=True))
-        # Measured on this fixture (fixed seed, deterministic): zero 0.0, boosted 0.0046,
-        # persistence 0.0192 — the largest of the three. 0.03 was ~1.9x that and could never
-        # actually fail; 0.025 keeps ~30% headroom above the real purge-gap drift while still
-        # catching a regression that meaningfully changes it.
+        # Measured on this fixture: zero 0.0, boosted 0.0046, persistence 0.0192. 0.025 leaves ~30% headroom
+        # and still catches a real regression.
         assert drift < 0.025, (
             f"{name}: temporal leaky run diverged by more than the purge gap explains "
             f"(drift={drift:.4f}): {got_temporal} vs {exp_temporal}")
@@ -268,9 +264,8 @@ def test_alpha_hat_sees_a_sites_full_history_across_the_temporal_boundary():
            "min_history": 1, "shrink": 0.0, "peer_key": "leaky"}
     _, test_t, _, _ = _score_fold(cfg, panel, train_raw, test_raw)
 
-    # Row 1's prior history is all 6 train rows (mean 2.5); row 2's is those 6 plus row 1 (mean 3.0).
-    # Truncated to test-side-only, row 1 would have NO prior observation (NaN, dropped) and row 2
-    # would average just the one prior test row (6.0), not 2.5 and 3.0.
+    # Row 1's prior history is the 6 train rows (mean 2.5); row 2's adds row 1 (mean 3.0). Truncated to
+    # test-side only, row 1 would have no prior (NaN) and row 2 would average 6.0.
     assert list(test_t["alpha_hat"]) == [2.5, 3.0], (
         "a test row's alpha_hat must be the expanding mean over ALL strictly-prior observations of "
         f"its own site, train-side included: got {list(test_t['alpha_hat'])}")
@@ -303,8 +298,8 @@ def test_embargoed_rows_feed_a_later_test_rows_alpha_hat():
            "min_history": 1, "shrink": 0.0, "peer_key": "leaky"}
     _, test_t, _, _ = _score_fold(cfg, panel, train_raw, test_raw)
 
-    # The test row's only prior observations of S0 are the train row (1.0) and the embargoed row
-    # (5.0) -> expanding mean 3.0. Dropping the embargoed row (the current defect) would give 1.0.
+    # Prior observations of S0 are the train row (1.0) and the embargoed row (5.0): mean 3.0. Dropping
+    # the embargoed row would give 1.0.
     assert list(test_t["alpha_hat"]) == [3.0], (
         "the test row's alpha_hat must include the embargoed row's ndvi_z_peer (a feature, known "
         f"at prediction time), got {list(test_t['alpha_hat'])}")
@@ -326,9 +321,8 @@ def test_within_xy_spatial_run_survives_a_column_degenerate_only_in_the_held_out
                              # constant every row in cluster A only; a real, varying signal elsewhere
                              "quirky": 0.0 if cluster == "A" else float(j)})
     df = pd.DataFrame(rows)
-    # "zero" alone made this test vacuous: Zero._predict never touches test[features], so it could
-    # not observe a train/test feature-name mismatch. "linear" runs Sklearn.predict, which indexes
-    # test[features] directly and raises KeyError the moment train and test disagree on columns.
+    # "zero" never touches test[features], so it cannot see a train/test feature-name mismatch;
+    # "linear" indexes test[features] and raises KeyError when they disagree.
     cfg = {"target": "within_xy", "features": ["ndvi_z_peer", "quirky"], "arms": ["zero", "linear"],
            "splits": ["spatial"], "min_history": 2, "shrink": 0.0, "seed": 42, "tau": -0.5,
            "peer_key": "leaky", "lat_band": 20.0, "elev_band": 1000.0}

@@ -57,8 +57,8 @@ from argotech.features.agronomic import (
     satellite_block,
 )
 
-# Real Sub-Saharan farming zones. Each spans >100 km so that rainfall genuinely varies within a
-# cluster — a cohort whose members all share one weather cell would make the peer label unlearnable.
+# Real Sub-Saharan farming zones, each >100 km across so rainfall varies within a cluster; a cohort
+# sharing one weather cell would make the peer label unlearnable.
 CLUSTERS = [
     {"name": "Kaduna_Grain_Belt",   "lat": (10.2, 11.5), "lon": (7.3, 8.5)},
     {"name": "Kano_Sudan_Savannah", "lat": (11.5, 12.6), "lon": (8.0, 9.2)},
@@ -66,39 +66,25 @@ CLUSTERS = [
     {"name": "Kenya_Rift_Valley",   "lat": (-0.2, 1.2),  "lon": (34.8, 36.1)},
     {"name": "Ethiopian_Highlands", "lat": (8.3, 9.9),   "lon": (38.0, 39.6)},
     {"name": "Tanzania_Morogoro",   "lat": (-8.0, -6.5), "lon": (36.4, 37.8)},
-    # Niger Delta. Added because it is where the registered farmers actually are — both farms in
-    # the production database sit near 4.93N 6.34E, and `assign_cluster` returned None for them, so
-    # every prediction there ran with all 17 cluster-relative twins and the peer anomaly NaN.
-    #
-    # Agronomically it is unlike the other six: coastal rainforest, ~2500-4000 mm of rain against
-    # the Sahel's 600-900, two cropping seasons rather than one, and root crops and vegetables
-    # rather than cereals. It will not behave like a savannah cluster and should not be expected to
-    # — which is the argument for sampling it rather than extrapolating into it.
+    # Added because the registered farmers are here (~4.93N 6.34E); `assign_cluster` returned None for
+    # them, leaving the peer anomaly NaN. Coastal rainforest, unlike the savannah clusters, so sample
+    # it rather than extrapolate into it.
     {"name": "Niger_Delta",         "lat": (4.3, 5.6),   "lon": (5.6, 6.9)},
 ]
 
 LABEL_HORIZON_INTERVALS = 1     # one P30D bucket ahead
 SEVERE_Z, ELEVATED_Z = -1.0, -0.35
 
-# NDVI = (NIR - Red) / (NIR + Red). NDVI <= 0 means NIR <= Red — that is water, cloud, shadow or
-# snow, never a vegetation canopy. A negative-NDVI observation is a non-canopy pixel, not a
-# low-vigour crop; letting it into a cohort (or accepting it as a label) both misdescribes that
-# site's state and drags the peer mean/sd toward a population this dataset was never meant to
-# describe. Applied to both the cohort and the label observation below.
+# NDVI <= 0 means water, cloud, shadow or snow, not a low-vigour crop. Excluded from the cohort and
+# from the label alike.
 MIN_VALID_NDVI = 0.0
 
-# Below this, a cohort's spread is not "peers happen to agree", it is a construction artefact
-# (duplicate scenes, a re-ingested cache entry) that would blow up the z-score's denominator.
-# Measured cohort sds in this panel run 0.07-0.33 (see the peer-standardisation-leak writeup), so
-# 0.005 sits well over an order of magnitude below anything a real cohort has produced — it refuses
-# only the degenerate case, never a genuine low-variance cohort — while still being ~5000x looser
-# than the previous 1e-6, which guarded against equal floats rather than degenerate spread.
+# Below this a cohort's spread is a construction artefact (duplicate scenes), not agreement, and
+# would blow up the z-score. Real cohort sds run 0.07-0.33.
 MIN_COHORT_SD = 0.005
 
-# `SentinelClient._stats` omits an interval with no valid statistics, so "the next bucket" is the
-# next *cloud-free* one, not the next 30 days. Measured over the cached histories, 7% of samples
-# were 60-240 days ahead and pooled into a target everything downstream calls a 30-day forecast.
-# 45 days admits the normal 30-day bucket (and its few days of aggregation slack) and nothing else.
+# An interval with no valid statistics is omitted upstream, so "the next bucket" can be 60-240 days
+# out (7% of samples). 45 days admits the normal 30-day bucket and nothing else.
 MAX_LABEL_GAP_DAYS = 45
 
 CACHE_DIR = Path(".cache/sentinel")
@@ -188,20 +174,10 @@ def bands_history(site: dict, days: int) -> list[dict]:
     )
 
 
-# A deterministic rebuild of data/training_set.parquet is NOT currently possible, and that is why
-# this change does not attempt one. The Sentinel/SAR caches are keyed `{site_id}-{days}` — date
-# independent, reusable across runs — but the meteo cache in `data.meteo.fetch_archive` is keyed
-# `{lat},{lon},{start},{end}`, and both dates are derived from `date.today()` at collection time.
-# The committed cache holds at least five distinct windows (2022-05-03/04/08/14 through
-# 2026-08-04/05/09/15): the panel was assembled across several days, and sites do not all share one
-# weather window. That matters because `_climatological_rain_30` uses each site's *full* range —
-# a different window changes the climatology, not just the cache key.
-#
-# A rebuild run today would request 2022-05-20..2026-08-21, matching none of the cached windows:
-# 100% meteo cache miss, ~122 fresh network calls (a prior backfill on this scale exhausted
-# Open-Meteo's daily quota), and a new weather window that would confound this NDVI-validity change
-# with an unrelated data-window change. So: no rebuild here. `end_date` below exists so a *future*
-# rebuild can be pinned and repeated deterministically once one is actually undertaken.
+# A deterministic rebuild of data/training_set.parquet is not currently possible: the meteo cache
+# is keyed on dates derived from `date.today()`, so a rebuild today misses every cached window
+# (~122 fresh Open-Meteo calls) and changes the climatology. `end_date` lets a future rebuild be
+# pinned and repeated.
 def collect_site(site: dict, years: int, end_date: date | None = None) -> dict | None:
     """Fetch both upstreams for one site. Returns None when either is unusable.
 
@@ -251,12 +227,9 @@ def _climatological_rain_30(daily: dict, end_idx: int, exclude_year: str) -> flo
 
 def build_samples(sites: list[dict]) -> pd.DataFrame:
     """Cross-join sites with their satellite observation dates, and label each from t+30."""
-    # Cohort NDVI per (cluster, sensing_date) — the concurrent cross-site cohort, kept for the
-    # *label* only. `forward_z` is never computed at serving, so it carries no train/serve skew and
-    # its concurrent construction is what makes it a peer-relative target worth predicting. The
-    # feature-side peer anomaly is standardised in the second pass instead; see `peer_stats`.
-    # Each entry carries the contributing site_id alongside its ndvi so a field can be excluded from
-    # its own cohort by *identity* below, not by value — see the peer-exclusion comment.
+    # Concurrent cross-site cohort NDVI per (cluster, sensing_date), for the label only. `forward_z` is
+    # never computed at serving, so its concurrent construction carries no train/serve skew. Entries
+    # keep `site_id` so a field can be excluded from its own cohort by identity.
     cohort: dict[tuple[str, str], list[tuple[str, float]]] = {}
     for s in sites:
         for obs in s["history"]:
@@ -276,24 +249,19 @@ def build_samples(sites: list[dict]) -> pd.DataFrame:
                 continue
             label_obs = future[0]
 
-            # The horizon has to *be* 30 days. A cloudy month is skipped by the upstream, so the
-            # next bucket can sit 60-240 days out; those are a different forecasting problem, not a
-            # noisier version of this one.
+            # A cloudy month is skipped upstream, so the next bucket can be 60-240 days out: a different
+            # forecasting problem, not a noisier one.
             gap = (date.fromisoformat(label_obs["sensing_date"])
                    - date.fromisoformat(obs["sensing_date"])).days
             if gap > MAX_LABEL_GAP_DAYS:
                 continue
 
-            # The label observation must itself be a valid canopy measurement — see MIN_VALID_NDVI.
-            # Accepting an invalid label while excluding the same value from peers' cohorts would be
-            # inconsistent: a water/cloud/shadow pixel is not a low-vigour outcome to standardise.
+            # The label observation must itself be a valid canopy measurement (see MIN_VALID_NDVI).
             label_ndvi = label_obs.get("ndvi")
             if not finite(label_ndvi) or label_ndvi < MIN_VALID_NDVI:
                 continue
 
-            # `satellite_block` does no filtering of its own, so a NaN observation reaches the row
-            # as NaN ndvi/ndmi/evi/ndvi_z_peer. The cohort above already excludes it, so this sample
-            # has no canopy state at all — there is nothing left for it to teach.
+            # `satellite_block` does not filter, so a NaN observation would give a row with no canopy state.
             if not finite(obs.get("ndvi")):
                 continue
 
@@ -306,11 +274,8 @@ def build_samples(sites: list[dict]) -> pd.DataFrame:
             past_ndvi = [o["ndvi"] for o in history[:k] if finite(o.get("ndvi"))]
 
             matched_sar = nearest_sar(s.get("sar", []), obs["sensing_date"])
-            # The peer reference is not known yet: it is the (cluster, month) statistic over the
-            # rows this loop is still building, and it must be computed over exactly the sample set
-            # `train.py` will snapshot into the artifact. Passing None leaves both `_z_peer` columns
-            # NaN; the second pass below fills them. Computing a reference here from a different
-            # population is how one column came to mean two things in the first place.
+            # The peer reference is not known yet: it must be computed over exactly the sample set `train.py`
+            # snapshots into the artifact, so both `_z_peer` columns stay NaN until the second pass.
             sat = {**satellite_block(obs, past_ndvi, None),
                    **radar_block(matched_sar, None)}
             site_ctx = {
@@ -320,9 +285,7 @@ def build_samples(sites: list[dict]) -> pd.DataFrame:
             row = build(window, sat, site_ctx)
 
             # --- label: peer-standardised NDVI one interval ahead ---
-            # Exclude the field itself by *site identity*, not by value: excluding by value (the
-            # previous form of this line) also drops any peer that happens to share this field's
-            # exact NDVI reading, silently shrinking and biasing the cohort.
+            # Exclude the field by site identity; excluding by value also drops peers sharing its NDVI.
             peers_future = [v for site_id, v in cohort.get((s["cluster"], label_obs["sensing_date"]), [])
                             if site_id != s["site_id"]]
             if len(peers_future) < 5:
@@ -332,8 +295,7 @@ def build_samples(sites: list[dict]) -> pd.DataFrame:
             if sd < MIN_COHORT_SD:
                 continue
             z = (label_ndvi - mean) / sd
-            # `NaN <= SEVERE_Z` is False and so is `NaN <= ELEVATED_Z`, which would label an
-            # *unobserved* outcome "healthy". An absent label is not a class.
+            # NaN compares False against both cuts and would label an unobserved outcome "healthy".
             if not finite(z):
                 continue
             row["label"] = 2 if z <= SEVERE_Z else (1 if z <= ELEVATED_Z else 0)
@@ -342,8 +304,7 @@ def build_samples(sites: list[dict]) -> pd.DataFrame:
             row["site_id"] = s["site_id"]
             row["cluster"] = s["cluster"]
             row["obs_date"] = obs["sensing_date"]
-            # The date the label was actually observed, so the horizon guard above is auditable and
-            # a temporal split can be honest about when each outcome became known.
+            # When the label was observed, so the horizon guard is auditable and temporal splits are honest.
             row["label_date"] = label_obs["sensing_date"]
             rows.append(row)
 
@@ -351,9 +312,7 @@ def build_samples(sites: list[dict]) -> pd.DataFrame:
     if df.empty:
         return df
 
-    # ---- second pass: the peer anomaly, against one reference both paths share ----------------
-    # `peer_stats` over these rows is exactly what `train.py` snapshots into the artifact, so the
-    # features here and the features serving builds are standardised against identical constants.
+    # ---- second pass: peer anomaly against the same reference serving uses (`peer_stats`) ----
     stats = peer_stats(df)
     for column, out in (("ndvi", "ndvi_z_peer"), ("rvi", "rvi_z_peer")):
         df[out] = [

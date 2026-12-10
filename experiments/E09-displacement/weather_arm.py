@@ -26,21 +26,15 @@ from argotech.data import meteo
 from argotech.features import agronomic
 from argotech.lab.panel import panel
 
-# The archive window must start >= WINDOW_DAYS before the panel's first obs_date (2022-09-10) so the
-# trailing 90-day slice is complete for every row -- 2022-05-14 leaves 119 days, comfortably clear.
-#
-# The exact dates are chosen to MATCH AN ALREADY-CACHED WINDOW, and that is the whole point:
-# `panel.collect_site` derives its window from `date.today()`, so the meteo cache holds a different
-# window per build day. An unaligned window turns all 122 true-site fetches into fresh API calls,
-# which is what exhausted Open-Meteo's rate limit on the first full run and dropped 88 of 122 sites
-# -- with the loss cluster-structured (Kano 6%, Kenya 10%) because sites are processed in name order.
-# This window is cached for 122/122 sites, so the true arm costs nothing and the whole budget goes
-# to the displaced cells, which are the only ones that actually need fetching.
+# The window must start >= WINDOW_DAYS before the panel's first obs_date (2022-09-10); 2022-05-14
+# leaves 119 days. The dates deliberately MATCH AN ALREADY-CACHED WINDOW: `panel.collect_site` keys
+# its window off `date.today()`, and an unaligned window made all 122 true-site fetches fresh API
+# calls, which exhausted Open-Meteo's limit and dropped 88 sites (cluster-structured). Cached for
+# 122/122 sites, so the budget goes to the displaced cells.
 START, END = "2022-05-14", "2026-08-15"
 
-# Open-Meteo's served archive grid, measured by probing (not assumed): successive cell centres are
-# 0.070299 deg apart in latitude and 0.080143 deg in longitude -- a ~7.8 x 8.8 km cell, i.e.
-# ERA5-Land at ~9 km, NOT the 0.25 deg / 28 km grid the spec originally assumed.
+# Open-Meteo's archive grid, probed: cell centres are 0.070299 deg apart in latitude and 0.080143 in
+# longitude (~9 km ERA5-Land), not the 0.25 deg the spec assumed.
 DLAT, DLON = 0.070299, 0.080143
 LAT0, LON0 = 11.353251, 7.934105
 
@@ -165,10 +159,9 @@ def main() -> None:
         if len(t) < 3 or np.std(t) == 0:
             summary["features"][f] = {"n": int(len(t)), "note": "degenerate"}
             continue
-        # Raw correlation across sites and dates is dominated by season and geography, which a few
-        # kilometres of displacement trivially preserves -- it would read ~0.99 even if every
-        # decision-relevant deviation were destroyed. The model consumes within-site deviations
-        # (peer z-scores, the within_* estimands), so the honest figure demeans by site first.
+        # Raw correlation is dominated by season and geography and would read ~0.99 even if every
+        # decision-relevant deviation were destroyed, so demean by site first (the model uses within-site
+        # deviations).
         sub = out.loc[ok, ["site_id"]].copy()
         sub["t"], sub["d"] = t, d
         wt = (sub["t"] - sub.groupby("site_id")["t"].transform("mean")).to_numpy()

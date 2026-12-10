@@ -36,13 +36,9 @@ class InferenceDetail(BaseModel):
     primary_drivers: list[str]
     # False when no Sentinel-2 scene was available and the assessment rests on physics alone.
     model_contributed: bool = True
-    # The trained cluster this field falls in, or None when it falls outside every one of them.
-    #
-    # None is not a detail. The artifact carries per-cluster standardisation constants, so a field
-    # outside all six gets NaN for all 17 `_cz` twins and for the peer anomaly — the model runs on
-    # roughly half its inputs, and the persistence path returns no vegetation hazard at all. The
-    # numbers still look ordinary, which is exactly why this has to be on the wire: the training
-    # set is Sahel, savannah and East African highlands, and a field elsewhere is an extrapolation.
+    # The trained cluster this field falls in, or None outside all of them. None means the per-cluster
+    # constants are missing: 17 `_cz` twins and the peer anomaly are NaN, the model runs on about half
+    # its inputs, and the numbers still look ordinary, so it must be on the wire.
     cluster: str | None = None
 
 
